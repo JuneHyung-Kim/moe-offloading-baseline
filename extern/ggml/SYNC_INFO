@@ -1,0 +1,5 @@
+source:  llama.cpp
+remote:  https://github.com/ggml-org/llama.cpp
+commit:  e5f070a1dca19baf3ae983273846b9a8c7c4231f
+short:   e5f070a
+synced:  2026-04-24T00:13:04Z

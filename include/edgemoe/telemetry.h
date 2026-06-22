@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+namespace edgemoe {
+
+// Lightweight observability for the two operational metrics that matter most for
+// a DRAM-constrained expert-offloading engine:
+//   - init cost: how long the always-resident weights take to load, and how much
+//     DRAM they (plus the KV cache) permanently occupy;
+//   - per-token offloading cost: how many expert bytes are read from flash.
+struct Telemetry {
+    // Init-time.
+    double resident_load_ms = 0.0;  // time to load all non-expert weights
+    size_t resident_bytes   = 0;    // always-resident weight DRAM
+    size_t kv_bytes         = 0;    // KV cache DRAM
+
+    // Prefill.
+    int    prefill_tokens = 0;
+    double prefill_ms     = 0.0;
+
+    // Decode.
+    int    decode_steps = 0;
+    double decode_ms    = 0.0;
+
+    // Flash I/O for offloaded experts (cumulative over the run).
+    size_t expert_bytes = 0;
+
+    void print_summary() const;            // human-readable table to stderr
+    void write_json(const std::string& path) const;  // machine-readable, for the bench harness
+};
+
+}  // namespace edgemoe
