@@ -1,4 +1,4 @@
-# EdgeMoE architecture
+# Architecture
 
 A minimal C++17 inference engine for running **MoE (Mixture-of-Experts) decoder LLMs** on
 DRAM-constrained edge devices. The core idea is **expert offloading**.

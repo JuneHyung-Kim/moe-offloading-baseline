@@ -4,13 +4,13 @@ This file guides Claude Code when working in this repository.
 
 ## Project Overview
 
-**EdgeMoE** is a minimal C++17 inference engine for running **MoE (Mixture-of-Experts)
+**moe-offloading-baseline** is a minimal C++17 inference engine for running **MoE (Mixture-of-Experts)
 decoder-only LLMs** on DRAM-constrained edge devices, built around **expert offloading**:
 
 - **All non-expert weights are resident in DRAM**, loaded once at init (embeddings,
   attention, norms, router `ffn_gate_inp`, LM head).
 - **Only experts are offloaded** to flash. Each token, after the router picks the top-k
-  experts, EdgeMoE reads *only those expert slices* from flash via `pread`, computes them
+  experts, the engine reads *only those expert slices* from flash via `pread`, computes them
   with `ggml_mul_mat_id`, and combines. A decode step reads `n_expert_used` experts per
   layer (e.g. 8/128) instead of the whole model.
 

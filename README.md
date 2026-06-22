@@ -1,4 +1,4 @@
-# EdgeMoE
+# moe-offloading-baseline
 
 A minimal C++17 inference engine for running **MoE (Mixture-of-Experts) decoder LLMs** on
 DRAM-constrained edge devices. The core idea is **expert offloading**.
@@ -9,7 +9,7 @@ DRAM-constrained edge devices. The core idea is **expert offloading**.
 
 In an MoE model most of the parameters live in the experts, but each token activates only
 the small top-k set the router picks. Attention, norms, the router, embeddings, and the LM
-head are small and reused on every token. So EdgeMoE:
+head are small and reused on every token. So this engine:
 
 - Keeps **all non-expert weights resident in DRAM** (loaded once at init).
 - **Offloads only the experts to flash.** Each token, after the router picks the top-k, only
@@ -121,6 +121,6 @@ docs/              architecture.md, backlog.md
 
 ## License
 
-EdgeMoE's own code is released under the MIT License; see [LICENSE](LICENSE).
+This project's own code is released under the MIT License; see [LICENSE](LICENSE).
 `extern/ggml/` is vendored from llama.cpp/ggml and is covered by its own MIT license; see
 [extern/ggml/LICENSE](extern/ggml/LICENSE).
