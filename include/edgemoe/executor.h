@@ -42,6 +42,9 @@ public:
               ggml_backend_buffer_type_t buft, int max_tokens, int n_threads = 4);
     void destroy();
 
+    // Force cold (page-cache-missing) reads on the expert store (benchmarking).
+    void set_cold_reads(bool c) { experts_.set_cold_reads(c); }
+
     // Persistent hidden state I/O ([n_embd * n_tokens] floats, token-major).
     void set_hidden(const float* data, int n_tokens);
     void get_hidden(float* out, int n_tokens) const;

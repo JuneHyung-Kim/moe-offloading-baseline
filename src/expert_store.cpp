@@ -69,6 +69,11 @@ bool ExpertStore::load_slices(const TensorMeta& meta, const std::vector<int>& ex
             return false;
         }
         bytes_read_ += meta.expert_stride;
+        if (cold_reads_) {
+            // Evict the just-read range from the page cache so the next read of
+            // this slice misses and goes to the actual storage device.
+            ::posix_fadvise(fd_, (off_t)src, (off_t)meta.expert_stride, POSIX_FADV_DONTNEED);
+        }
     }
     return true;
 }

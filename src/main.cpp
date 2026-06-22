@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "edgemoe/sampler.h"
@@ -20,6 +21,7 @@ void usage(const char* prog) {
         "  --seed S            RNG seed (default random)\n"
         "  --chat              apply the model's chat template if present\n"
         "  --ctx N             max sequence length (default model context)\n"
+        "  -t, --threads N     CPU compute threads (default: detected core count)\n"
         "  --tokens \"a,b,c\"    use these prompt token ids directly (skip the\n"
         "                      tokenizer; for evaluation against another engine)\n"
         "  --tokens-file PATH  read token ids (comma/space/newline separated) from\n"
@@ -27,7 +29,10 @@ void usage(const char* prog) {
         "  --dump-logits PATH  teacher-forced eval mode: write per-position\n"
         "                      logprobs to PATH (.logprobs) and exit (no generation)\n"
         "  --dump-topk K       top-k width stored per position by --dump-logits (default 64)\n"
-        "  --metrics-json PATH write run telemetry as JSON to PATH\n",
+        "  --metrics-json PATH write run telemetry as JSON to PATH\n"
+        "  --cold-reads        drop each expert slice from the OS page cache after\n"
+        "                      reading, so reads miss the cache and reach the storage\n"
+        "                      device (benchmarking the uncached-read cost)\n",
         prog);
 }
 
@@ -66,8 +71,10 @@ int main(int argc, char** argv) {
     std::string model_path, prompt, raw_tokens, tokens_file, dump_logits, metrics_json;
     int   n_predict = 64;
     int   ctx       = 0;
+    int   n_threads = 0;   // 0 => detect core count below
     int   dump_topk = 64;
     bool  chat      = false;
+    bool  cold_reads = false;
     edgemoe::Sampler::Params sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -85,11 +92,13 @@ int main(int argc, char** argv) {
         else if (a == "--seed") sp.seed = (uint64_t)std::strtoull(next("--seed"), nullptr, 10);
         else if (a == "--chat") chat = true;
         else if (a == "--ctx") ctx = std::atoi(next("--ctx"));
+        else if (a == "-t" || a == "--threads") n_threads = std::atoi(next("--threads"));
         else if (a == "--tokens") raw_tokens = next("--tokens");
         else if (a == "--tokens-file") tokens_file = next("--tokens-file");
         else if (a == "--dump-logits") dump_logits = next("--dump-logits");
         else if (a == "--dump-topk") dump_topk = std::atoi(next("--dump-topk"));
         else if (a == "--metrics-json") metrics_json = next("--metrics-json");
+        else if (a == "--cold-reads") cold_reads = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); usage(argv[0]); return 2; }
     }
@@ -117,6 +126,15 @@ int main(int argc, char** argv) {
     edgemoe::InferenceSession::Config cfg;
     cfg.model_path = model_path;
     cfg.max_seq_len = ctx;
+    cfg.cold_reads = cold_reads;
+    if (n_threads > 0) {
+        cfg.n_threads = n_threads;
+    } else {
+        unsigned hw = std::thread::hardware_concurrency();
+        cfg.n_threads = hw > 0 ? (int)hw : cfg.n_threads;
+    }
+    std::fprintf(stderr, "compute threads: %d%s\n", cfg.n_threads,
+                 n_threads > 0 ? "" : " (auto)");
     if (!session.init(cfg)) {
         std::fprintf(stderr, "ERROR: failed to init session\n");
         return 1;

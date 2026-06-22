@@ -25,6 +25,7 @@ public:
         int max_seq_len = 0;    // 0 => model context_length
         int prefill_chunk = 256;
         int n_threads = 4;
+        bool cold_reads = false;  // force page-cache-missing reads (drop after read)
     };
 
     InferenceSession() = default;

@@ -75,6 +75,7 @@ bool InferenceSession::init(const Config& cfg) {
                         prefill_chunk_, cfg.n_threads)) {
         return false;
     }
+    executor_.set_cold_reads(cfg.cold_reads);
     pos_ = 0;
     return true;
 }

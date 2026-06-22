@@ -34,6 +34,14 @@ public:
     bool open(const std::string& gguf_path);
     void close();
 
+    // Force cold reads (benchmarking): after each slice read, drop it from the
+    // OS page cache (posix_fadvise DONTNEED) so the next read of that slice
+    // misses the cache and goes to the actual storage device instead of DRAM.
+    // Off by default (reads served from the page cache when present). This is
+    // how the warm-cache vs. device-read regimes are compared; it does not slow
+    // the device down, it only forces reads to actually reach it.
+    void set_cold_reads(bool c) { cold_reads_ = c; }
+
     // Read the slices for `experts` from the 3D stack `meta`, in the given order,
     // into `dst` (slice c at byte offset c * meta.expert_stride). `dst` must hold
     // at least experts.size() * meta.expert_stride bytes. Returns false on error.
@@ -44,6 +52,7 @@ public:
 private:
     int    fd_         = -1;
     size_t bytes_read_ = 0;
+    bool   cold_reads_ = false;
 };
 
 }  // namespace edgemoe

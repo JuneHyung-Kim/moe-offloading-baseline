@@ -21,8 +21,11 @@ inference time (loading one expert can be ~20x its compute), so reducing and hid
 whole game.
 
 Development starts CPU-centric (fast iteration); the mechanisms are device-agnostic and portable to
-a GPU compute path later. The slow-flash regime is emulated on a fast dev box by dropping the OS
-page cache for expert reads (`posix_fadvise(... DONTNEED)`), so reads hit the device.
+a GPU compute path later. On a dev box we cannot make the local SSD slower, so we instead **bracket**
+the regimes by toggling the OS page cache: warm reads are served from the page cache (DRAM — the
+"experts fit in fast memory" upper bound), and `--cold-reads` drops each slice after reading
+(`posix_fadvise(... DONTNEED)`) so reads miss the cache and reach the actual storage device (the
+offloaded case). A real edge device with slower storage sits at or beyond the cold measurement.
 
 ## 2. The three mechanisms
 
@@ -114,7 +117,8 @@ it.
 ## 4. Roadmap (research-first)
 
 1. **Measurement baseline (no new mechanism).** Instrument decode into file-read / expert-compute /
-   non-expert-compute; emulate cold flash; report the load:compute ratio (the headroom).
+   non-expert-compute; compare warm (page cache) vs. cold (`--cold-reads`, page-cache miss →
+   device) reads; report the load:compute ratio (the headroom).
 2. **Expert cache (LCU).** Persistent DRAM slots + slot map + Eq. 3-4. Measure hit-rate ceiling and
    LCU vs. LRU/LFU miss penalty.
 3. **Adaptive precision.** Low-precision sidecar generator; two-source `ExpertStore`; score-based
