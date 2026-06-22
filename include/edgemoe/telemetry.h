@@ -24,6 +24,14 @@ struct Telemetry {
     int    decode_steps = 0;
     double decode_ms    = 0.0;
 
+    // Decode-phase wall-clock split, isolated to the decode loop. This is the
+    // load:compute ratio that bounds how much an expert cache / mixed precision /
+    // prefetch can help: on a flash-offloaded edge device expert load is expected
+    // to dominate. Sums over the decode loop; divide by decode_steps for per-token.
+    double decode_expert_load_ms    = 0.0;  // flash read + stage of selected experts
+    double decode_expert_compute_ms = 0.0;  // expert SwiGLU matmuls
+    double decode_nonexpert_ms      = 0.0;  // attention + router + LM head
+
     // Flash I/O for offloaded experts (cumulative over the run).
     size_t expert_bytes = 0;
 

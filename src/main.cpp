@@ -100,12 +100,17 @@ int main(int argc, char** argv) {
     // The tokenizer is only needed to turn text into ids or ids back into text.
     // The evaluation path takes ids directly and never decodes, so it can run on
     // models shipped without a tokenizer (e.g. test fixtures).
-    const bool ids_given      = !raw_tokens.empty() || !tokens_file.empty();
-    const bool need_tokenizer = !ids_given || dump_logits.empty();
+    const bool ids_given     = !raw_tokens.empty() || !tokens_file.empty();
+    const bool want_tokenizer = !ids_given || dump_logits.empty();
     edgemoe::Tokenizer tokenizer;
-    if (need_tokenizer && !tokenizer.load_from_gguf(model_path)) {
-        std::fprintf(stderr, "ERROR: failed to load tokenizer\n");
+    bool have_tok = false;
+    if (want_tokenizer) have_tok = tokenizer.load_from_gguf(model_path);
+    if (!ids_given && !have_tok) {
+        std::fprintf(stderr, "ERROR: failed to load tokenizer (needed to encode the text prompt)\n");
         return 1;
+    }
+    if (want_tokenizer && !have_tok) {
+        std::fprintf(stderr, "note: no tokenizer in model; streaming raw token ids\n");
     }
 
     edgemoe::InferenceSession session;
@@ -122,7 +127,7 @@ int main(int argc, char** argv) {
         tokens = parse_token_ids(raw_tokens);   // evaluation path: ids given directly
     } else if (!tokens_file.empty()) {
         tokens = read_token_ids_file(tokens_file);  // evaluation path: ids from a file
-    } else if (chat && tokenizer.has_chat_template()) {
+    } else if (chat && have_tok && tokenizer.has_chat_template()) {
         tokens = tokenizer.apply_chat_template(prompt);
     }
     if (tokens.empty() && !prompt.empty()) tokens = tokenizer.encode(prompt, /*add_bos=*/true);
@@ -150,16 +155,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, i ? ",%d" : "%d", tokens[i]);
     std::fprintf(stderr, "], generating up to %d...\n", n_predict);
 
-    const int eos = (chat && tokenizer.has_chat_template()) ? tokenizer.eot_id()
+    const int eos = !have_tok ? -1
+                  : (chat && tokenizer.has_chat_template()) ? tokenizer.eot_id()
                                                             : tokenizer.eos_id();
     edgemoe::Sampler sampler(sp);
     std::string text;
     std::vector<int> gen = session.generate(
         tokens, n_predict, sampler, eos,
         [&](int tok) {
-            std::string piece = tokenizer.decode(tok);
-            text += piece;
-            std::fputs(piece.c_str(), stderr);
+            if (have_tok) {
+                std::string piece = tokenizer.decode(tok);
+                text += piece;
+                std::fputs(piece.c_str(), stderr);
+            } else {
+                std::fprintf(stderr, "%d ", tok);
+            }
             std::fflush(stderr);
         });
     std::fputc('\n', stderr);

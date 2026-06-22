@@ -72,6 +72,17 @@ public:
     // Cumulative bytes read from flash for offloaded experts (telemetry).
     size_t expert_bytes_read() const { return experts_.bytes_read(); }
 
+    // Cumulative wall-clock split (telemetry), accumulated across every forward
+    // call. The session snapshots these around the decode loop to isolate the
+    // per-token decode breakdown (the load:compute ratio that bounds how much an
+    // expert cache / mixed precision / prefetch can help).
+    //   expert_load_ms     : flash read + stage of the selected expert slices
+    //   expert_compute_ms  : Graph B (expert SwiGLU matmuls)
+    //   nonexpert_compute_ms : Graph A (attention + router) + the LM head
+    double expert_load_ms()       const { return expert_load_ms_; }
+    double expert_compute_ms()    const { return expert_compute_ms_; }
+    double nonexpert_compute_ms() const { return nonexpert_compute_ms_; }
+
 private:
     const ModelManifest*   manifest_ = nullptr;
     const ResidentWeights* resident_ = nullptr;
@@ -86,6 +97,10 @@ private:
 
     int max_tokens_ = 0;
     int n_threads_  = 4;
+
+    double expert_load_ms_       = 0.0;
+    double expert_compute_ms_    = 0.0;
+    double nonexpert_compute_ms_ = 0.0;
 
     // Look up a resident weight by per-layer suffix (e.g. "attn_q.weight").
     ggml_tensor* w(int layer, const char* suffix) const;

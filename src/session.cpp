@@ -140,6 +140,12 @@ std::vector<int> InferenceSession::generate(const std::vector<int>& prompt, int 
     telemetry_.prefill_tokens += (int)prompt.size();
     telemetry_.prefill_ms += ms_since(t0);
 
+    // Snapshot the executor's cumulative phase timers so the decode-loop delta
+    // isolates the per-token decode breakdown (load vs. compute).
+    const double pre_load   = executor_.expert_load_ms();
+    const double pre_exp    = executor_.expert_compute_ms();
+    const double pre_nonexp = executor_.nonexpert_compute_ms();
+
     int tok = sampler.sample(logits.data(), vocab);
     for (int step = 0; step < max_new; ++step) {
         if (tok == eos_id) break;
@@ -152,6 +158,9 @@ std::vector<int> InferenceSession::generate(const std::vector<int>& prompt, int 
         telemetry_.decode_ms += ms_since(td);
         tok = sampler.sample(logits.data(), vocab);
     }
+    telemetry_.decode_expert_load_ms    = executor_.expert_load_ms()       - pre_load;
+    telemetry_.decode_expert_compute_ms = executor_.expert_compute_ms()    - pre_exp;
+    telemetry_.decode_nonexpert_ms      = executor_.nonexpert_compute_ms() - pre_nonexp;
     telemetry_.expert_bytes = executor_.expert_bytes_read();
     return out;
 }

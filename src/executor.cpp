@@ -1,5 +1,6 @@
 #include "edgemoe/executor.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -7,6 +8,14 @@
 #include "ggml-cpu.h"
 
 namespace edgemoe {
+
+namespace {
+using time_point = std::chrono::steady_clock::time_point;
+inline time_point now() { return std::chrono::steady_clock::now(); }
+inline double ms_since(time_point t0) {
+    return std::chrono::duration<double, std::milli>(now() - t0).count();
+}
+}  // namespace
 
 bool BlockExecutor::init(const ModelManifest& manifest, const ResidentWeights& resident,
                          KVCacheManager& kv, const std::string& gguf_path,
@@ -198,11 +207,13 @@ bool BlockExecutor::run_attn_router(int layer, int n_tokens, int start_pos,
     }
     ggml_backend_tensor_set(mask, mask_data.data(), 0, mask_data.size() * sizeof(float));
 
+    time_point t_attn = now();
     if (ggml_backend_graph_compute(backend_, gf) != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "ERROR: graph_compute failed\n");
         ggml_free(ctx);
         return false;
     }
+    nonexpert_compute_ms_ += ms_since(t_attn);
 
     // Read router outputs and gather per-token combine weights on the host.
     std::vector<int32_t> sel((size_t)k * n_tokens);
@@ -298,10 +309,12 @@ bool BlockExecutor::compute_logits(float* out, int token_pos) {
     ggml_cgraph* gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, logits);
     if (!ggml_gallocr_alloc_graph(galloc_, gf)) { ggml_free(ctx); return false; }
+    time_point t_head = now();
     if (ggml_backend_graph_compute(backend_, gf) != GGML_STATUS_SUCCESS) {
         ggml_free(ctx);
         return false;
     }
+    nonexpert_compute_ms_ += ms_since(t_head);
     ggml_backend_tensor_get(logits, out, 0, (size_t)cfg.vocab_size * sizeof(float));
     ggml_free(ctx);
     return true;
@@ -383,18 +396,23 @@ bool BlockExecutor::run_experts(int layer, const AttnRouterResult& sel) {
         ggml_backend_tensor_set(dst, buf.data(), 0, buf.size());
         return true;
     };
-    if (!load(gate_s, gate_m) || !load(up_s, up_m) || !load(down_s, down_m)) {
+    time_point t_load = now();
+    bool loaded = load(gate_s, gate_m) && load(up_s, up_m) && load(down_s, down_m);
+    expert_load_ms_ += ms_since(t_load);
+    if (!loaded) {
         ggml_free(ctx);
         return false;
     }
     ggml_backend_tensor_set(ids, cs.remapped.data(), 0, cs.remapped.size() * sizeof(int32_t));
     ggml_backend_tensor_set(wts, sel.weights.data(), 0, sel.weights.size() * sizeof(float));
 
+    time_point t_exp = now();
     if (ggml_backend_graph_compute(backend_, gf) != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "ERROR: graph_compute (experts) failed\n");
         ggml_free(ctx);
         return false;
     }
+    expert_compute_ms_ += ms_since(t_exp);
 
     ggml_free(ctx);
     return true;

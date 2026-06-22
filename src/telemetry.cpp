@@ -21,6 +21,16 @@ void Telemetry::print_summary() const {
     if (decode_steps > 0) {
         std::fprintf(stderr, "  Decode           : %d tokens, %.1f ms/tok\n",
                      decode_steps, decode_ms / decode_steps);
+        const double d = (double)decode_steps;
+        const double split = decode_expert_load_ms + decode_expert_compute_ms + decode_nonexpert_ms;
+        const double pct = split > 0.0 ? 100.0 / split : 0.0;
+        std::fprintf(stderr,
+            "    expert load    : %6.2f ms/tok (%.1f%%)\n"
+            "    expert compute : %6.2f ms/tok (%.1f%%)\n"
+            "    non-expert     : %6.2f ms/tok (%.1f%%)\n",
+            decode_expert_load_ms / d,    decode_expert_load_ms * pct,
+            decode_expert_compute_ms / d, decode_expert_compute_ms * pct,
+            decode_nonexpert_ms / d,      decode_nonexpert_ms * pct);
     }
 
     int total_tokens = prefill_tokens + decode_steps;
@@ -51,12 +61,16 @@ void Telemetry::write_json(const std::string& path) const {
         "  \"decode_steps\": %d,\n"
         "  \"decode_ms\": %.3f,\n"
         "  \"decode_ms_per_tok\": %.3f,\n"
+        "  \"decode_expert_load_ms\": %.3f,\n"
+        "  \"decode_expert_compute_ms\": %.3f,\n"
+        "  \"decode_nonexpert_ms\": %.3f,\n"
         "  \"expert_bytes\": %zu,\n"
         "  \"expert_mb_per_tok\": %.4f\n"
         "}\n",
         resident_load_ms, resident_bytes, kv_bytes,
         prefill_tokens, prefill_ms, prefill_ms_per_tok,
         decode_steps, decode_ms, decode_ms_per_tok,
+        decode_expert_load_ms, decode_expert_compute_ms, decode_nonexpert_ms,
         expert_bytes, expert_mb_per_tok);
     std::fclose(f);
 }
