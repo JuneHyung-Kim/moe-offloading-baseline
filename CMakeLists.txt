@@ -34,6 +34,7 @@ add_library(edgemoe_core STATIC
     src/kv_cache.cpp
     src/executor.cpp
     src/expert_store.cpp
+    src/expert_cache.cpp
     src/session.cpp
     src/telemetry.cpp
 )

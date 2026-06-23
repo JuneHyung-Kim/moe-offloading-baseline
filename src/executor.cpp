@@ -20,7 +20,7 @@ inline double ms_since(time_point t0) {
 bool BlockExecutor::init(const ModelManifest& manifest, const ResidentWeights& resident,
                          KVCacheManager& kv, const std::string& gguf_path,
                          ggml_backend_t backend, ggml_backend_buffer_type_t buft,
-                         int max_tokens, int n_threads) {
+                         int max_tokens, int n_threads, int cache_experts) {
     manifest_   = &manifest;
     resident_   = &resident;
     kv_         = &kv;
@@ -29,6 +29,7 @@ bool BlockExecutor::init(const ModelManifest& manifest, const ResidentWeights& r
     n_threads_  = n_threads;
 
     if (!experts_.open(gguf_path)) return false;
+    if (!cache_.init(manifest, buft, cache_experts)) return false;
 
     galloc_ = ggml_gallocr_new(buft);
     if (!galloc_) {
@@ -60,6 +61,7 @@ bool BlockExecutor::init(const ModelManifest& manifest, const ResidentWeights& r
 
 void BlockExecutor::destroy() {
     experts_.close();
+    cache_.destroy();
     if (galloc_)     { ggml_gallocr_free(galloc_); galloc_ = nullptr; }
     if (hidden_buf_) { ggml_backend_buffer_free(hidden_buf_); hidden_buf_ = nullptr; }
     if (hidden_ctx_) { ggml_free(hidden_ctx_); hidden_ctx_ = nullptr; }
@@ -274,12 +276,14 @@ bool BlockExecutor::embed(const int32_t* tokens, int n_tokens) {
 
 bool BlockExecutor::forward(const int32_t* tokens, int n_tokens, int start_pos) {
     if (!embed(tokens, n_tokens)) return false;
+    if (cache_.enabled()) cache_.begin_forward_pass(n_tokens);
     const int n_layers = manifest_->config().n_layers;
     for (int l = 0; l < n_layers; l++) {
         AttnRouterResult r;
         if (!run_attn_router(l, n_tokens, start_pos, r)) return false;
         if (!run_experts(l, r)) return false;
     }
+    if (cache_.enabled()) cache_.end_forward_pass();
     return true;
 }
 
@@ -320,7 +324,41 @@ bool BlockExecutor::compute_logits(float* out, int token_pos) {
     return true;
 }
 
+ggml_tensor* BlockExecutor::build_expert_ffn(ggml_context* ctx, ggml_tensor* gate_stack,
+                                             ggml_tensor* up_stack, ggml_tensor* down_stack,
+                                             ggml_tensor* ids, ggml_tensor* wts, int layer,
+                                             int n_tokens, int k) {
+    const ModelConfig& cfg = manifest_->config();
+    const int n_embd = cfg.n_embd;
+
+    ggml_tensor* inp = ggml_view_2d(ctx, hidden_, n_embd, n_tokens, hidden_->nb[1], 0);
+    ggml_tensor* ffn_normed = ggml_mul(ctx,
+        ggml_rms_norm(ctx, inp, cfg.rms_norm_eps), w(layer, "ffn_norm.weight"));
+    ggml_tensor* b = ggml_reshape_3d(ctx, ffn_normed, n_embd, 1, n_tokens);
+
+    // SwiGLU expert FFN over only the selected experts (rows picked by `ids`).
+    ggml_tensor* gate = ggml_mul_mat_id(ctx, gate_stack, b, ids);   // [n_ff_exp, k, n_tokens]
+    ggml_tensor* up   = ggml_mul_mat_id(ctx, up_stack, b, ids);
+    ggml_tensor* act  = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    ggml_tensor* exp_out = ggml_mul_mat_id(ctx, down_stack, act, ids);  // [n_embd, k, n_tokens]
+
+    // Weight each expert's output, then sum across the k selected experts.
+    exp_out = ggml_mul(ctx, exp_out, wts);
+    ggml_tensor* moe = ggml_view_2d(ctx, exp_out, n_embd, n_tokens, exp_out->nb[2], 0);
+    for (int j = 1; j < k; j++) {
+        ggml_tensor* slot = ggml_view_2d(ctx, exp_out, n_embd, n_tokens,
+                                         exp_out->nb[2], (size_t)j * exp_out->nb[1]);
+        moe = ggml_add(ctx, moe, slot);
+    }
+
+    ggml_tensor* out = ggml_add(ctx, moe, inp);   // residual
+    ggml_tensor* hidden_dst = ggml_view_2d(ctx, hidden_, n_embd, n_tokens, hidden_->nb[1], 0);
+    return ggml_cpy(ctx, out, hidden_dst);
+}
+
 bool BlockExecutor::run_experts(int layer, const AttnRouterResult& sel) {
+    if (cache_.enabled()) return run_experts_cached(layer, sel);
+
     const ModelConfig& cfg = manifest_->config();
     const int n_embd    = cfg.n_embd;
     const int n_ff_exp  = cfg.n_ff_exp;
@@ -355,29 +393,8 @@ bool BlockExecutor::run_experts(int layer, const AttnRouterResult& sel) {
     ggml_tensor* wts    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, k, n_tokens);
     for (ggml_tensor* t : {gate_s, up_s, down_s, ids, wts}) ggml_set_input(t);
 
-    ggml_tensor* inp = ggml_view_2d(ctx, hidden_, n_embd, n_tokens, hidden_->nb[1], 0);
-    ggml_tensor* ffn_normed = ggml_mul(ctx,
-        ggml_rms_norm(ctx, inp, cfg.rms_norm_eps), w(layer, "ffn_norm.weight"));
-    ggml_tensor* b = ggml_reshape_3d(ctx, ffn_normed, n_embd, 1, n_tokens);
-
-    // SwiGLU expert FFN over only the selected experts.
-    ggml_tensor* gate = ggml_mul_mat_id(ctx, gate_s, b, ids);   // [n_ff_exp, k, n_tokens]
-    ggml_tensor* up   = ggml_mul_mat_id(ctx, up_s, b, ids);
-    ggml_tensor* act  = ggml_mul(ctx, ggml_silu(ctx, gate), up);
-    ggml_tensor* exp_out = ggml_mul_mat_id(ctx, down_s, act, ids);  // [n_embd, k, n_tokens]
-
-    // Weight each expert's output, then sum across the k selected experts.
-    exp_out = ggml_mul(ctx, exp_out, wts);
-    ggml_tensor* moe = ggml_view_2d(ctx, exp_out, n_embd, n_tokens, exp_out->nb[2], 0);
-    for (int j = 1; j < k; j++) {
-        ggml_tensor* slot = ggml_view_2d(ctx, exp_out, n_embd, n_tokens,
-                                         exp_out->nb[2], (size_t)j * exp_out->nb[1]);
-        moe = ggml_add(ctx, moe, slot);
-    }
-
-    ggml_tensor* out = ggml_add(ctx, moe, inp);   // residual
-    ggml_tensor* hidden_dst = ggml_view_2d(ctx, hidden_, n_embd, n_tokens, hidden_->nb[1], 0);
-    ggml_tensor* writeback = ggml_cpy(ctx, out, hidden_dst);
+    ggml_tensor* writeback =
+        build_expert_ffn(ctx, gate_s, up_s, down_s, ids, wts, layer, n_tokens, k);
 
     ggml_cgraph* gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, writeback);
@@ -409,6 +426,77 @@ bool BlockExecutor::run_experts(int layer, const AttnRouterResult& sel) {
     time_point t_exp = now();
     if (ggml_backend_graph_compute(backend_, gf) != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr, "ERROR: graph_compute (experts) failed\n");
+        ggml_free(ctx);
+        return false;
+    }
+    expert_compute_ms_ += ms_since(t_exp);
+
+    ggml_free(ctx);
+    return true;
+}
+
+bool BlockExecutor::run_experts_cached(int layer, const AttnRouterResult& sel) {
+    const int n_tokens = sel.n_tokens;
+    const int k        = sel.k;
+
+    const TensorMeta* gate_m = manifest_->get("blk." + std::to_string(layer) + ".ffn_gate_exps.weight");
+    const TensorMeta* up_m   = manifest_->get("blk." + std::to_string(layer) + ".ffn_up_exps.weight");
+    const TensorMeta* down_m = manifest_->get("blk." + std::to_string(layer) + ".ffn_down_exps.weight");
+    if (!gate_m || !up_m || !down_m) {
+        std::fprintf(stderr, "ERROR: missing expert stacks for layer %d\n", layer);
+        return false;
+    }
+
+    // Make every distinct selected expert resident; only misses reach flash. Each
+    // gets pinned for this step so a later miss cannot evict a co-selected expert.
+    ExpertSelection cs = compact_experts(sel.selected);   // reused for the distinct set
+    cache_.begin_layer_step();
+    time_point t_load = now();
+    for (int e : cs.unique) {
+        bool was_miss = false;
+        if (cache_.ensure_resident(layer, e, experts_, *gate_m, *up_m, *down_m, was_miss) < 0) {
+            return false;
+        }
+    }
+    expert_load_ms_ += ms_since(t_load);
+    cache_.record_use(layer, sel.selected);
+
+    // ids map each token's selected expert to its global cache slot.
+    std::vector<int32_t> ids_data((size_t)k * n_tokens);
+    for (size_t i = 0; i < sel.selected.size(); ++i) {
+        ids_data[i] = cache_.slot_of(layer, sel.selected[i]);
+    }
+
+    ggml_init_params ip = {};
+    ip.mem_size   = ggml_tensor_overhead() * (64 + 4 * k) + ggml_graph_overhead();
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ggml_context* ctx = ggml_init(ip);
+    if (!ctx) return false;
+
+    ggml_tensor* ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, n_tokens);
+    ggml_tensor* wts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, k, n_tokens);
+    ggml_set_input(ids);
+    ggml_set_input(wts);
+
+    // The expert stacks are the persistent cache buffers (pre-allocated leaves).
+    ggml_tensor* writeback = build_expert_ffn(ctx, cache_.gate(), cache_.up(), cache_.down(),
+                                              ids, wts, layer, n_tokens, k);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, writeback);
+
+    if (!ggml_gallocr_alloc_graph(galloc_, gf)) {
+        std::fprintf(stderr, "ERROR: gallocr_alloc_graph (cached experts) failed\n");
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_backend_tensor_set(ids, ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(wts, sel.weights.data(), 0, sel.weights.size() * sizeof(float));
+
+    time_point t_exp = now();
+    if (ggml_backend_graph_compute(backend_, gf) != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "ERROR: graph_compute (cached experts) failed\n");
         ggml_free(ctx);
         return false;
     }

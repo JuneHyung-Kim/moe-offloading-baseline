@@ -32,7 +32,10 @@ void usage(const char* prog) {
         "  --metrics-json PATH write run telemetry as JSON to PATH\n"
         "  --cold-reads        drop each expert slice from the OS page cache after\n"
         "                      reading, so reads miss the cache and reach the storage\n"
-        "                      device (benchmarking the uncached-read cost)\n",
+        "                      device (benchmarking the uncached-read cost)\n"
+        "  --cache-experts N   resident expert-cache capacity in slots (one slot = one\n"
+        "                      expert's gate+up+down); 0 = off. Only misses reach flash.\n"
+        "                      Must be >= n_expert.\n",
         prog);
 }
 
@@ -73,6 +76,7 @@ int main(int argc, char** argv) {
     int   ctx       = 0;
     int   n_threads = 0;   // 0 => detect core count below
     int   dump_topk = 64;
+    int   cache_experts = 0;
     bool  chat      = false;
     bool  cold_reads = false;
     edgemoe::Sampler::Params sp;
@@ -99,6 +103,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-topk") dump_topk = std::atoi(next("--dump-topk"));
         else if (a == "--metrics-json") metrics_json = next("--metrics-json");
         else if (a == "--cold-reads") cold_reads = true;
+        else if (a == "--cache-experts") cache_experts = std::atoi(next("--cache-experts"));
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); usage(argv[0]); return 2; }
     }
@@ -127,6 +132,7 @@ int main(int argc, char** argv) {
     cfg.model_path = model_path;
     cfg.max_seq_len = ctx;
     cfg.cold_reads = cold_reads;
+    cfg.cache_experts = cache_experts;
     if (n_threads > 0) {
         cfg.n_threads = n_threads;
     } else {

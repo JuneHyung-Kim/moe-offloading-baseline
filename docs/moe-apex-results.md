@@ -167,3 +167,108 @@ it stays as the table above, not a figure.)
 On the committed int8 tier, decode is **~1.65 s/tok and ~90% expert-read** in the offloaded regime —
 read dominates even harder than at Q4. Phase 2 (resident cache) turns the repeated 1668.9 MB/tok
 re-reads into hits; Phase 3 (adaptive precision) cuts the bytes of the misses that remain.
+
+## Phase 2: resident expert cache (LCU)
+
+Phase 1b showed decode is **read-bound**: with no cache, every token re-reads ~1.9 GB of expert
+slices. Phase 2 adds a **resident, global DRAM cache** of expert slices (one slot = one expert's
+gate+up+down; key = `(layer, expert)`), with the paper's **Least Costly Used** eviction (Eq. 4). In
+this single-precision tier the cost term of Eq. 3 is dormant (`C_t = H_t`), so LCU here is
+use-frequency plus a layer-distance recency bonus. The cache buffer *is* the `mul_mat_id` expert
+stack; only a **miss** reaches flash. The LCU-vs-LRU/LFU/FLD comparison is a mixed-precision
+miss-*penalty* metric and belongs to Phase 3 (see `docs/moe-apex.md` §4).
+
+### Setup
+- Same model/box/regime as Phase 1b: **Qwen3-30B-A3B Q8_0**, CPU, **8 threads**, `--ctx 2048`,
+  greedy, **64 decode steps** (longer than Phase 1b's 15 so the cache reaches steady state; the
+  prompt's prefill warms it first). One ~40-token prompt — indicative, not a tuned benchmark.
+- **`--cold-reads` is the experimental control**, not a slow-device simulation: it drops each missed
+  slice from the OS page cache (`posix_fadvise DONTNEED`) so the **LCU cache of size `C` is the only
+  cache**. Without it the page cache would confound the measurement.
+- **Independent variable: cache capacity `C`** (`--cache-experts`), swept over
+  {0, 256, 512, 1024, 2048, 4096} slots. `C=0` is the Phase 1b no-cache anchor. One expert slot is
+  **4.78 MiB** (measured as `cache_bytes / C`), so the run reads each missed expert as one 4.78 MiB
+  slice. Policy is fixed (LCU); the token stream is fixed across all `C`.
+- The cache is **deterministic**: hit/miss counts are byte-identical across repeated runs, so the
+  hit rate needs a single run; decode ms/tok varied <1.5% run-to-run, so `C ≤ 512` use the median of
+  3 and `C ≥ 1024` a single run.
+
+The result splits on two axes. **Axis A (mechanism)** — hit-rate vs. capacity — is
+hardware-independent and deterministic: it transfers to a slower edge device unchanged. **Axis B
+(this box)** — decode ms/tok vs. capacity — is Axis A's hit-rate projected onto this NVMe's
+bandwidth, and is where the Phase 1→2 speedup lives (as the gap from `C=0`).
+
+### Axis A — reuse capture (hardware-independent)
+
+| capacity `C` | DRAM | decode hit-rate | flash read/tok |
+|-------------:|-----:|----------------:|---------------:|
+| 0 (no cache) | —      | 0%        | 1925 MB (full re-read) |
+| 256          | 1.3 GB | **31.3%** | 1322 MB |
+| 512          | 2.6 GB | **47.2%** | 1016 MB |
+| 1024         | 5.1 GB | **67.4%** | 627 MB |
+| 2048         | 10.3 GB| **88.9%** | 214 MB |
+| 4096         | 20.5 GB| **96.9%** | 60 MB |
+
+![Hit-rate and flash bytes vs. capacity](images/phase2_hitrate.png)
+
+The model's expert reuse is **highly cacheable**: 5.1 GB (1024 slots, ~8% of the 6144 experts)
+already captures two-thirds of the per-token re-reads, and flash traffic falls in lock-step with the
+hit rate. This is the portable Phase 2 result — on a slower edge device the *hit rate at a given
+capacity is identical*; only its time value (Axis B) changes.
+
+### Axis B — decode latency on this box (offloaded, cold reads)
+
+| capacity `C` | ms/tok | speedup | expert load | expert compute | non-expert |
+|-------------:|-------:|--------:|------------:|---------------:|-----------:|
+| 0 (no cache) | **1653** | 1.0×  | 1475 (89%) | 121 | 54 |
+| 256          | 1132   | 1.5×    | 963        | 108 | 48 |
+| 512          | 896    | 1.8×    | 744        | 102 | 47 |
+| 1024         | 587    | 2.8×    | 455        |  88 | 43 |
+| 2048         | 254    | 6.5×    | 159        |  58 | 35 |
+| 4096         | **143**| **11.6×** | 62 (43%) |  48 | 32 |
+
+![Decode ms/tok vs. capacity](images/phase2_latency.png)
+
+(`C=0`'s 1653 ms/tok reproduces Phase 1b's ~1.65 s/tok cold baseline — the harness is consistent.)
+
+### Reading
+- **The cache removes the bottleneck Phase 1 identified.** The expert-load bucket collapses from
+  **1475 ms (89% of the token)** to **62 ms (43%)**. At `C=4096` decode is **no longer read-bound** —
+  compute + non-expert (80 ms) now outweigh the read (62 ms). The whole premise of Phase 1 ("decode
+  is read-bound") is something the cache, given enough DRAM, *dissolves*.
+- **ms/tok is hit-rate projected through this box's storage**, not an independent finding:
+  `ms ≈ compute_floor + (1 − hit) × bytes × (1/bandwidth)`. The load bucket tracks `(1 − hit)`
+  almost exactly (1475 → 62 ms as hit goes 0 → 97%). Compute also shrinks (121 → 48 ms) because
+  fewer reads mean less memory-bandwidth contention — a second-order win.
+- **Edge relevance lives in the small-`C` points.** `C=4096` (20.5 GB) is most of this box's RAM,
+  not an edge budget. The edge-relevant operating points are `C=256…1024` (1.3–5.1 GB → 1.5–2.8×),
+  and the curve is concave (diminishing returns). Crucially, on slower edge storage the *same* hit
+  rates would buy a *larger* ms speedup, since each avoided miss costs more — so Axis A understates
+  the edge benefit.
+
+### Correctness
+The cache is a pure loading optimization — same experts, same combine, only de-duplicated reads — so
+output must be bit-identical to the no-cache path. Verified two ways: **byte-identical
+`eval_logprobs`** on the tiny fixture (cache off vs. `C=8`/`C=16`, `cmp` clean), and **identical
+64-token greedy generation** on the real model across `C=0`, `512`, `4096`. Eviction quality affects
+only the miss count (flash bytes), never the result.
+
+### Caveats
+- One prompt, one greedy trajectory; hit rates are for this token stream (Phase 1's caveat stands).
+- CPU compute; a GPU would shrink the compute floor and make the cache's read-elimination an even
+  larger share of the win.
+- Hit rate is measured at 64 decode steps from a prefill-warmed cache; very short generations pay
+  more first-touch misses.
+- Absolute flash MB anchors on the directly-measured slot (4.78 MiB); the decisive cross-check is
+  the baseline decode ms/tok (1653 here vs. ~1650 in Phase 1b).
+
+(Figures: `python3 tools/plot_phase2.py --json-dir <sweep-dir>`; the sweep is six `--cache-experts`
+points under `--cold-reads`, metrics emitted via `--metrics-json`.)
+
+### Conclusion
+A resident LCU cache turns Phase 1b's repeated ~1.9 GB/tok re-reads into hits: **5 GB of DRAM →
+67% hit / 2.8×**, and at large capacity decode stops being read-bound entirely (**96.9% hit /
+11.6×**, load down to 43% of the token). The portable result is the hit-rate-vs-capacity curve;
+the ms/tok is its value on this NVMe. Phase 3 (adaptive precision) attacks the **bytes of the
+misses that remain** — and is where LCU's cost-asymmetry (and its comparison vs. LRU/LFU/FLD)
+finally becomes live.

@@ -32,6 +32,14 @@ struct Telemetry {
     double decode_expert_compute_ms = 0.0;  // expert SwiGLU matmuls
     double decode_nonexpert_ms      = 0.0;  // attention + router + LM head
 
+    // Resident expert cache (when enabled). Decode-phase hit/miss counts over
+    // per-distinct-expert residency queries; cache_bytes is the DRAM the slots
+    // occupy. The hit rate is the fraction of selected experts already resident —
+    // i.e. the re-reads the cache eliminates.
+    size_t decode_cache_hits   = 0;
+    size_t decode_cache_misses = 0;
+    size_t cache_bytes         = 0;
+
     // Flash I/O for offloaded experts (cumulative over the run).
     size_t expert_bytes = 0;
 

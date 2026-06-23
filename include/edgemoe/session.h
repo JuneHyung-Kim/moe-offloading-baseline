@@ -26,6 +26,7 @@ public:
         int prefill_chunk = 256;
         int n_threads = 4;
         bool cold_reads = false;  // force page-cache-missing reads (drop after read)
+        int cache_experts = 0;    // resident expert-cache capacity in slots (0 = off)
     };
 
     InferenceSession() = default;

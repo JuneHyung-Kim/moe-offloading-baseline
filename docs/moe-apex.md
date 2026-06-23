@@ -119,11 +119,18 @@ it.
 1. **Measurement baseline (no new mechanism).** Instrument decode into file-read / expert-compute /
    non-expert-compute; compare warm (page cache) vs. cold (`--cold-reads`, page-cache miss →
    device) reads; report the load:compute ratio (the headroom).
-2. **Expert cache (LCU).** Persistent DRAM slots + slot map + Eq. 3-4. Measure hit-rate ceiling and
-   LCU vs. LRU/LFU miss penalty.
+2. **Expert cache (LCU).** A persistent, global DRAM slot pool (one slot = one expert's
+   gate/up/down; key = `(layer, expert)`) that *is* the `mul_mat_id` expert stack, with LCU
+   eviction (Eq. 4). Single precision here, so the cost term of Eq. 3 is dormant (`C_t = H_t`): LCU
+   reduces to use-frequency plus the layer-distance recency bonus. Measure the hit-rate ceiling vs.
+   cache capacity and the decode speedup from eliminating re-reads. Correctness gate: byte-identical
+   logprobs vs. the no-cache baseline (the cache changes only which bytes are re-read, not the math).
+   The LCU-vs-LRU/LFU/FLD/Random comparison is **not** here — it is a mixed-precision *miss-penalty*
+   metric (the paper's Fig. 21 / §5.6.3), so it lives in step 3 where the cost asymmetry is live.
 3. **Adaptive precision.** Low-precision sidecar generator; two-source `ExpertStore`; score-based
-   high/low/skip on miss; per-precision caches and matmuls. Measure flash-byte reduction and
-   accuracy delta.
+   high/low/skip on miss; per-precision caches and matmuls. Now the cost term of Eq. 3 is live, so
+   this is where LCU is compared against LRU/LFU/FLD/Random on cache miss *penalty* (Fig. 21 /
+   §5.6.3). Measure flash-byte reduction and accuracy delta.
 4. **Prefetching.** Stacked prediction + background prefetch + non-evict marking; measure the
    overlap limit and multi-layer-ahead strategy.
 5. **Validation.** Correctness on the tiny fixture (`eval_logprobs` delta; byte-identical when all

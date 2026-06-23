@@ -13,6 +13,9 @@ void Telemetry::print_summary() const {
     std::fprintf(stderr, "  KV cache         : %.1f MB\n", mb(kv_bytes));
     std::fprintf(stderr, "  Always-resident  : %.1f MB (weights + KV)\n",
                  mb(resident_bytes + kv_bytes));
+    if (cache_bytes > 0) {
+        std::fprintf(stderr, "  Expert cache     : %.1f MB resident slots\n", mb(cache_bytes));
+    }
 
     if (prefill_tokens > 0) {
         std::fprintf(stderr, "  Prefill          : %d tokens in %.1f ms (%.1f ms/tok)\n",
@@ -31,6 +34,14 @@ void Telemetry::print_summary() const {
             decode_expert_load_ms / d,    decode_expert_load_ms * pct,
             decode_expert_compute_ms / d, decode_expert_compute_ms * pct,
             decode_nonexpert_ms / d,      decode_nonexpert_ms * pct);
+
+        const size_t queries = decode_cache_hits + decode_cache_misses;
+        if (queries > 0) {
+            std::fprintf(stderr,
+                "    expert cache   : %.1f%% hit (%zu hits / %zu misses per %d tok)\n",
+                100.0 * decode_cache_hits / queries,
+                decode_cache_hits, decode_cache_misses, decode_steps);
+        }
     }
 
     int total_tokens = prefill_tokens + decode_steps;
@@ -64,6 +75,9 @@ void Telemetry::write_json(const std::string& path) const {
         "  \"decode_expert_load_ms\": %.3f,\n"
         "  \"decode_expert_compute_ms\": %.3f,\n"
         "  \"decode_nonexpert_ms\": %.3f,\n"
+        "  \"decode_cache_hits\": %zu,\n"
+        "  \"decode_cache_misses\": %zu,\n"
+        "  \"cache_bytes\": %zu,\n"
         "  \"expert_bytes\": %zu,\n"
         "  \"expert_mb_per_tok\": %.4f\n"
         "}\n",
@@ -71,6 +85,7 @@ void Telemetry::write_json(const std::string& path) const {
         prefill_tokens, prefill_ms, prefill_ms_per_tok,
         decode_steps, decode_ms, decode_ms_per_tok,
         decode_expert_load_ms, decode_expert_compute_ms, decode_nonexpert_ms,
+        decode_cache_hits, decode_cache_misses, cache_bytes,
         expert_bytes, expert_mb_per_tok);
     std::fclose(f);
 }

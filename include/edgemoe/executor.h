@@ -7,6 +7,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include "edgemoe/expert_cache.h"
 #include "edgemoe/expert_store.h"
 #include "edgemoe/kv_cache.h"
 #include "edgemoe/manifest.h"
@@ -39,11 +40,16 @@ public:
 
     bool init(const ModelManifest& manifest, const ResidentWeights& resident,
               KVCacheManager& kv, const std::string& gguf_path, ggml_backend_t backend,
-              ggml_backend_buffer_type_t buft, int max_tokens, int n_threads = 4);
+              ggml_backend_buffer_type_t buft, int max_tokens, int n_threads = 4,
+              int cache_experts = 0);
     void destroy();
 
     // Force cold (page-cache-missing) reads on the expert store (benchmarking).
     void set_cold_reads(bool c) { experts_.set_cold_reads(c); }
+
+    // Reset the expert cache's sequence-level records (use counts, last-pass set,
+    // token normalizer). Slot contents persist. Call at the start of a sequence.
+    void begin_sequence() { if (cache_.enabled()) cache_.begin_sequence(); }
 
     // Persistent hidden state I/O ([n_embd * n_tokens] floats, token-major).
     void set_hidden(const float* data, int n_tokens);
@@ -86,6 +92,13 @@ public:
     double expert_compute_ms()    const { return expert_compute_ms_; }
     double nonexpert_compute_ms() const { return nonexpert_compute_ms_; }
 
+    // Expert-cache telemetry (cumulative). hits/misses count per-distinct-expert
+    // residency queries; the cache is disabled when cache_experts == 0.
+    bool   cache_enabled() const { return cache_.enabled(); }
+    size_t cache_hits()    const { return cache_.hits(); }
+    size_t cache_misses()  const { return cache_.misses(); }
+    size_t cache_bytes()   const { return cache_.cache_bytes(); }
+
 private:
     const ModelManifest*   manifest_ = nullptr;
     const ResidentWeights* resident_ = nullptr;
@@ -93,6 +106,7 @@ private:
     ggml_backend_t         backend_  = nullptr;
     ggml_gallocr_t         galloc_   = nullptr;
     ExpertStore            experts_;
+    ExpertCache            cache_;
 
     ggml_context*         hidden_ctx_ = nullptr;
     ggml_backend_buffer_t hidden_buf_ = nullptr;
@@ -107,6 +121,18 @@ private:
 
     // Look up a resident weight by per-layer suffix (e.g. "attn_q.weight").
     ggml_tensor* w(int layer, const char* suffix) const;
+
+    // Graph B body shared by the streaming and cached expert paths: ffn_norm ->
+    // mul_mat_id(gate/up) over `*_stack` -> SwiGLU -> mul_mat_id(down) -> weight &
+    // sum by `wts` -> residual -> write back into the persistent hidden. `ids`
+    // selects rows of the stacks per token. Returns the write-back node.
+    ggml_tensor* build_expert_ffn(ggml_context* ctx, ggml_tensor* gate_stack,
+                                  ggml_tensor* up_stack, ggml_tensor* down_stack,
+                                  ggml_tensor* ids, ggml_tensor* wts, int layer,
+                                  int n_tokens, int k);
+
+    // Expert stage backed by the resident ExpertCache (only misses reach flash).
+    bool run_experts_cached(int layer, const AttnRouterResult& sel);
 };
 
 }  // namespace edgemoe

@@ -72,10 +72,11 @@ bool InferenceSession::init(const Config& cfg) {
     if (!kv_.init(mc, max_seq_len_, buft_)) return false;
     telemetry_.kv_bytes = kv_.total_bytes();
     if (!executor_.init(manifest_, resident_, kv_, cfg.model_path, backend_, buft_,
-                        prefill_chunk_, cfg.n_threads)) {
+                        prefill_chunk_, cfg.n_threads, cfg.cache_experts)) {
         return false;
     }
     executor_.set_cold_reads(cfg.cold_reads);
+    telemetry_.cache_bytes = executor_.cache_bytes();
     pos_ = 0;
     return true;
 }
@@ -136,16 +137,19 @@ std::vector<int> InferenceSession::generate(const std::vector<int>& prompt, int 
     const int vocab = manifest_.config().vocab_size;
     std::vector<float> logits;
 
+    executor_.begin_sequence();  // reset expert-cache sequence records
     clock::time_point t0 = clock::now();
     if (!prefill(prompt, logits)) return out;
     telemetry_.prefill_tokens += (int)prompt.size();
     telemetry_.prefill_ms += ms_since(t0);
 
-    // Snapshot the executor's cumulative phase timers so the decode-loop delta
-    // isolates the per-token decode breakdown (load vs. compute).
+    // Snapshot the executor's cumulative phase timers (and cache counters) so the
+    // decode-loop delta isolates the per-token decode breakdown (load vs. compute).
     const double pre_load   = executor_.expert_load_ms();
     const double pre_exp    = executor_.expert_compute_ms();
     const double pre_nonexp = executor_.nonexpert_compute_ms();
+    const size_t pre_hits   = executor_.cache_hits();
+    const size_t pre_misses = executor_.cache_misses();
 
     int tok = sampler.sample(logits.data(), vocab);
     for (int step = 0; step < max_new; ++step) {
@@ -162,6 +166,8 @@ std::vector<int> InferenceSession::generate(const std::vector<int>& prompt, int 
     telemetry_.decode_expert_load_ms    = executor_.expert_load_ms()       - pre_load;
     telemetry_.decode_expert_compute_ms = executor_.expert_compute_ms()    - pre_exp;
     telemetry_.decode_nonexpert_ms      = executor_.nonexpert_compute_ms() - pre_nonexp;
+    telemetry_.decode_cache_hits        = executor_.cache_hits()   - pre_hits;
+    telemetry_.decode_cache_misses      = executor_.cache_misses() - pre_misses;
     telemetry_.expert_bytes = executor_.expert_bytes_read();
     return out;
 }
@@ -197,6 +203,7 @@ bool InferenceSession::eval_logprobs(const std::vector<int>& tokens, int top_k,
     std::vector<int32_t> order(vocab);
     std::vector<int32_t> chunk;
 
+    executor_.begin_sequence();  // reset expert-cache sequence records
     clock::time_point t0 = clock::now();
     pos_ = 0;
     size_t i = 0;
